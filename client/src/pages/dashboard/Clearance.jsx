@@ -26,6 +26,7 @@ const Clearance = () => {
   const [loading, setLoading] = useState(true);
   const [payingAccount, setPayingAccount] = useState(null);
   const [confirmingPlan, setConfirmingPlan] = useState(null);
+  const [restrictionReasons, setRestrictionReasons] = useState([]);
 
   const fetchData = useCallback(async () => {
     try {
@@ -52,14 +53,25 @@ const Clearance = () => {
     return new Intl.NumberFormat('en-NG', { style: 'currency', currency: 'NGN' }).format(amount);
   };
 
+  const getPaymentErrorMessage = (error) => {
+    const data = error.response?.data;
+    if (data?.reasons?.length) {
+      return `${data.message || 'Clearance is currently restricted.'} ${data.reasons.join(' ')}`;
+    }
+    return data?.message || 'Payment failed. Ensure you have enough wallet balance.';
+  };
+
   const handlePayAccount = async (planId, accountIndex) => {
     setPayingAccount(`${planId}-${accountIndex}`);
     try {
       const { data } = await payClearanceAccount({ planId, accountIndex });
       toast.success(data.message || 'Clearance payment completed successfully.');
+      setRestrictionReasons([]);
       fetchData();
     } catch (error) {
-      toast.error(error.response?.data?.message || 'Payment failed. Ensure you have enough wallet balance.');
+      const reasons = error.response?.data?.reasons;
+      setRestrictionReasons(Array.isArray(reasons) ? reasons : []);
+      toast.error(getPaymentErrorMessage(error));
     } finally {
       setPayingAccount(null);
     }
@@ -77,9 +89,12 @@ const Clearance = () => {
     try {
       const { data } = await payClearanceAccount({ planId });
       toast.success(data.message || 'Clearance payment completed successfully.');
+      setRestrictionReasons([]);
       fetchData();
     } catch (error) {
-      toast.error(error.response?.data?.message || 'Payment failed. Ensure you have enough wallet balance.');
+      const reasons = error.response?.data?.reasons;
+      setRestrictionReasons(Array.isArray(reasons) ? reasons : []);
+      toast.error(getPaymentErrorMessage(error));
     } finally {
       setPayingAccount(null);
     }
@@ -160,6 +175,21 @@ const Clearance = () => {
           <FaCreditCard /> Fund Wallet
         </button>
       </div>
+
+      {restrictionReasons.length > 0 && (
+        <div className="defaults-plan-warning" role="alert"
+          style={{ borderLeftColor: '#dc2626', background: '#fef2f2', marginBottom: 20 }}>
+          <FaShieldAlt style={{ color: '#dc2626' }} />
+          <div>
+            <strong style={{ display: 'block', marginBottom: 6 }}>Clearance is currently restricted</strong>
+            <ul style={{ margin: 0, paddingLeft: 18 }}>
+              {restrictionReasons.map((reason, index) => (
+                <li key={`${reason}-${index}`}>{reason}</li>
+              ))}
+            </ul>
+          </div>
+        </div>
+      )}
 
       <div className="defaults-stats-grid">
         {statsCards.map((card, i) => (

@@ -1,6 +1,11 @@
 import { query, getClient } from '../config/db.js';
 import { createNotification } from '../models/notificationModel.js';
 import { sendTermiiSMS } from '../utils/termiiService.js';
+import {
+  evaluateClearanceRestrictions,
+  createClearanceRestrictionError,
+  notifyClearanceRestriction
+} from '../services/clearancePolicyService.js';
 
 const parseDefaultIdFromReference = (reference) => {
   if (!reference) return null;
@@ -171,6 +176,7 @@ export const processCompletedPayment = async (
 ) => {
 
   const client = await getClient();
+  let clearanceRestrictionContext = null;
 
   try {
 
@@ -274,6 +280,29 @@ export const processCompletedPayment = async (
     );
 
     const completedTx = updatedTxRows[0];
+
+    if (
+      completedTx.type === 'clearance' &&
+      completedTx.plan_id
+    ) {
+      const restriction = await evaluateClearanceRestrictions(
+        client,
+        completedTx.user_id,
+        completedTx.plan_id
+      );
+      if (!restriction.allowed) {
+        clearanceRestrictionContext = {
+          userId: completedTx.user_id,
+          planId: completedTx.plan_id,
+          reasons: restriction.reasons,
+          details: restriction.details
+        };
+        throw createClearanceRestrictionError(
+          restriction.reasons,
+          restriction.details
+        );
+      }
+    }
 
     // =====================================================
     // HANDLE TRANSACTION TYPES
@@ -657,6 +686,18 @@ export const processCompletedPayment = async (
   } catch (error) {
 
     await client.query('ROLLBACK');
+
+    if (
+      error.code === 'CLEARANCE_RESTRICTED' &&
+      clearanceRestrictionContext
+    ) {
+      await notifyClearanceRestriction(
+        clearanceRestrictionContext.userId,
+        clearanceRestrictionContext.planId,
+        clearanceRestrictionContext.reasons,
+        clearanceRestrictionContext.details
+      );
+    }
 
     console.error(
       '[processCompletedPayment ERROR]',

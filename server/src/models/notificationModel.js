@@ -3,13 +3,21 @@ import { query } from '../config/db.js';
 /**
  * Create a new notification
  */
-export const createNotification = async (userId, type, title, message) => {
-  const sql = `
+export const createNotification = async (userId, type, title, message, eventKey = null) => {
+  const sql = eventKey ? `
+    INSERT INTO notifications (user_id, type, title, message, event_key)
+    VALUES ($1, $2, $3, $4, $5)
+    ON CONFLICT (event_key) DO NOTHING
+    RETURNING *;
+  ` : `
     INSERT INTO notifications (user_id, type, title, message)
     VALUES ($1, $2, $3, $4)
     RETURNING *;
   `;
-  const result = await query(sql, [userId, type, title, message]);
+  const params = eventKey
+    ? [userId, type, title, message, eventKey]
+    : [userId, type, title, message];
+  const result = await query(sql, params);
   return result.rows[0];
 };
 

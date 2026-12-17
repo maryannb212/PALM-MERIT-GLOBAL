@@ -30,6 +30,11 @@ import crypto from 'crypto';
 import { createNotification } from '../models/notificationModel.js';
 import { logWebhookEvent } from '../utils/webhookLogger.js';
 import { query } from '../config/db.js';
+import {
+  evaluateClearanceRestrictions,
+  createClearanceRestrictionError,
+  notifyClearanceRestriction
+} from '../services/clearancePolicyService.js';
 
 dotenv.config();
 
@@ -109,6 +114,33 @@ export const initializeTransaction = async (req, res) => {
         return res.status(400).json({
           code: 'FUNDING_TERMS_REQUIRED',
           message: 'Please confirm that you have read and agreed to Palm Merit\'s Terms & Conditions before your first wallet funding.'
+        });
+      }
+    }
+
+    if (transactionType === 'clearance' && planId) {
+      const restriction = await evaluateClearanceRestrictions(
+        { query },
+        userId,
+        planId
+      );
+      if (!restriction.allowed) {
+        const restrictionError = createClearanceRestrictionError(
+          restriction.reasons,
+          restriction.details
+        );
+        const notificationSent = await notifyClearanceRestriction(
+          userId,
+          planId,
+          restrictionError.reasons,
+          restrictionError.details
+        );
+        return res.status(403).json({
+          code: restrictionError.code,
+          message: restrictionError.message,
+          reasons: restrictionError.reasons,
+          details: restrictionError.details,
+          notificationSent
         });
       }
     }

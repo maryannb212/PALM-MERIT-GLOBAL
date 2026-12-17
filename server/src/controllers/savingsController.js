@@ -3,6 +3,11 @@ import { getClient, query } from '../config/db.js';
 import { createWalletLedgerEntry } from '../models/transactionModel.js';
 import { clearDefaultsWithWallet } from '../helpers/defaultClearance.js';
 import { createReferralCodeForPlan } from '../models/referralModel.js';
+import {
+  evaluateClearanceRestrictions,
+  createClearanceRestrictionError,
+  notifyClearanceRestriction
+} from '../services/clearancePolicyService.js';
 
 export const subscribeToPlan = async (req, res) => {
   try {
@@ -258,6 +263,19 @@ export const payClearanceFee = async (req, res) => {
         throw new Error('Clearance already paid fully');
       }
 
+      const restriction = await evaluateClearanceRestrictions(
+        client,
+        userId,
+        planId,
+        plan
+      );
+      if (!restriction.allowed) {
+        throw createClearanceRestrictionError(
+          restriction.reasons,
+          restriction.details
+        );
+      }
+
       const { rows: users } = await client.query('SELECT available_balance, wallet_balance FROM users WHERE id = $1 FOR UPDATE', [userId]);
       const user = users[0];
 
@@ -331,6 +349,21 @@ export const payClearanceFee = async (req, res) => {
       res.json({ message: `Account ${(accountIndex || 0) + 1} cleared. ${remaining} account(s) remaining for this plan.`, accounts_cleared: newCleared, accounts_remaining: remaining });
     } catch (error) {
       await client.query('ROLLBACK');
+      if (error.code === 'CLEARANCE_RESTRICTED') {
+        const notificationSent = await notifyClearanceRestriction(
+          userId,
+          error.details?.planId || planId,
+          error.reasons,
+          error.details
+        );
+        return res.status(403).json({
+          code: error.code,
+          message: error.message,
+          reasons: error.reasons,
+          details: error.details,
+          notificationSent
+        });
+      }
       res.status(400).json({ message: error.message });
     } finally {
       client.release();
@@ -405,6 +438,60 @@ export const bulkClearance = async (req, res) => {
         throw new Error('No plans pending clearance payment');
       }
 
+      const restrictionReasons = [];
+      const restrictionDetails = {
+        planIds: [],
+        completedWeeks: null,
+        userDefaultCount: 0,
+        downlineDefaultCount: 0,
+        reasonCodes: []
+      };
+      for (const plan of plans) {
+        const restriction = await evaluateClearanceRestrictions(
+          client,
+          userId,
+          plan.id,
+          plan
+        );
+        if (!restriction.allowed) {
+          restrictionReasons.push(
+            `${plan.plan_name}: ${restriction.reasons.join(' ')}`
+          );
+          restrictionDetails.planIds.push(plan.id);
+          if (
+            restrictionDetails.completedWeeks === null ||
+            restriction.details.completedWeeks <
+              restrictionDetails.completedWeeks
+          ) {
+            restrictionDetails.completedWeeks =
+              restriction.details.completedWeeks;
+          }
+          restrictionDetails.userDefaultCount =
+            Math.max(
+              restrictionDetails.userDefaultCount,
+              restriction.details.userDefaultCount
+            );
+          restrictionDetails.downlineDefaultCount =
+            Math.max(
+              restrictionDetails.downlineDefaultCount,
+              restriction.details.downlineDefaultCount
+            );
+          restrictionDetails.reasonCodes = [
+            ...new Set([
+              ...restrictionDetails.reasonCodes,
+              ...restriction.details.reasonCodes
+            ])
+          ];
+        }
+      }
+
+      if (restrictionReasons.length > 0) {
+        throw createClearanceRestrictionError(
+          restrictionReasons,
+          restrictionDetails
+        );
+      }
+
       // Calculate total fee (3000 per remaining account per plan)
       let totalFee = 0;
       for (const plan of plans) {
@@ -465,6 +552,21 @@ export const bulkClearance = async (req, res) => {
       res.json({ message: `Bulk clearance completed for ${plans.length} plan(s). Total fee: ₦${totalFee.toLocaleString()}`, plans: updatedPlans });
     } catch (error) {
       await client.query('ROLLBACK');
+      if (error.code === 'CLEARANCE_RESTRICTED') {
+        const notificationSent = await notifyClearanceRestriction(
+          userId,
+          'bulk',
+          error.reasons,
+          error.details
+        );
+        return res.status(403).json({
+          code: error.code,
+          message: error.message,
+          reasons: error.reasons,
+          details: error.details,
+          notificationSent
+        });
+      }
       res.status(400).json({ message: error.message });
     } finally {
       client.release();
