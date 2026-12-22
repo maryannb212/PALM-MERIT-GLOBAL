@@ -92,6 +92,19 @@ export const runStartupCatchupDeductions = async () => {
             await client.query('ROLLBACK');
             continue;
           }
+          const { rows: unresolvedDefaults } = await client.query(
+            `SELECT COALESCE(SUM(penalty_amount), 0) AS penalty_amount
+             FROM defaults
+             WHERE plan_id = $1 AND resolved = FALSE`,
+            [plan.id]
+          );
+          const missedContributionRemaining = Math.floor(
+            parseFloat(unresolvedDefaults[0]?.penalty_amount || 0) / 2
+          );
+          if (missedContributionRemaining >= remainingToTarget) {
+            await client.query('ROLLBACK');
+            continue;
+          }
           const owedAmount = Math.floor(Math.min(expectedTotal - currentAmount, remainingToTarget));
           console.log(`Plan ${plan.id} (${plan.plan_name}) is behind. Expected: N${expectedTotal}, Actual: N${currentAmount}. Catching up N${owedAmount}...`);
 
@@ -153,14 +166,17 @@ const computeIsDue = (plan, config, lastDeductionDate, watNow, todayDayName) => 
     }
   } else {
     if (!lastDeductionDate) {
-      if (plan.preferred_day && plan.preferred_day.trim().toLowerCase() === todayDayName.toLowerCase()) {
+      const startWat = toWATDate(new Date(plan.start_date));
+      const daysSinceStart = calendarDaysBetween(watNow, startWat);
+
+      // CREST is registered on the chosen day, but the first 4,000 weekly contribution
+      // waits until 7 days after registration. Other programmes keep their legacy flow.
+      if (plan.plan_name === 'CREST') {
+        isDue = daysSinceStart >= 7;
+      } else if (plan.preferred_day && plan.preferred_day.trim().toLowerCase() === todayDayName.toLowerCase()) {
         isDue = true;
-      } else {
-        const startWat = toWATDate(new Date(plan.start_date));
-        const daysSinceStart = calendarDaysBetween(watNow, startWat);
-        if (daysSinceStart >= 7) {
-          isDue = true;
-        }
+      } else if (daysSinceStart >= 7) {
+        isDue = true;
       }
     } else {
       const lastWat = toWATDate(new Date(lastDeductionDate));
@@ -191,6 +207,21 @@ const processDuePlan = async (plan, config, watDateStr, watNow) => {
     const remainingToTarget = targetAmount > 0 ? Math.floor(targetAmount - currentAmountLocked) : Infinity;
     if (remainingToTarget <= 0) {
       console.log(`Plan ${plan.id}: target already reached (N${currentAmountLocked}/N${targetAmount}). Skipping deduction.`);
+      await client.query('ROLLBACK');
+      return;
+    }
+
+    const { rows: unresolvedDefaults } = await client.query(
+      `SELECT COALESCE(SUM(penalty_amount), 0) AS penalty_amount
+       FROM defaults
+       WHERE plan_id = $1 AND resolved = FALSE`,
+      [plan.id]
+    );
+    const missedContributionRemaining = Math.floor(
+      (parseFloat(unresolvedDefaults[0]?.penalty_amount || 0) / 2)
+    );
+    if (remainingToTarget > 0 && missedContributionRemaining >= remainingToTarget) {
+      console.log(`Plan ${plan.id}: cycle is complete except for unresolved default payment. Skipping automatic deductions until the default is cleared.`);
       await client.query('ROLLBACK');
       return;
     }
@@ -308,12 +339,33 @@ export const runDeductionJob = async () => {
       WHERE plan_id = ANY($1) AND missed_date = $2::date
     `, [planIds, watDateStr]);
 
+    // Step 3b: Find cycles that would be complete after clearing their defaults.
+    // A default contributes half of its penalty amount back to savings.
+    const { rows: unresolvedDefaults } = await query(`
+      SELECT plan_id, COALESCE(SUM(penalty_amount), 0) AS penalty_amount
+      FROM defaults
+      WHERE plan_id = ANY($1) AND resolved = FALSE
+      GROUP BY plan_id
+    `, [planIds]);
+
     // Step 4: Build lookup maps
     const lastTxByPlan = {};
     for (const row of lastTxRows) {
       lastTxByPlan[row.plan_id] = row.created_at;
     }
     const todayDefaultPlans = new Set(todayDefaults.map(d => d.plan_id));
+    const defaultCompletionPlanIds = new Set();
+    for (const row of unresolvedDefaults) {
+      const plan = activePlans.find(p => p.id === row.plan_id);
+      if (!plan) continue;
+      const remainingToTarget = Math.floor(
+        parseFloat(plan.target_amount || 0) - parseFloat(plan.current_amount || 0)
+      );
+      const missedContributionRemaining = Math.floor(parseFloat(row.penalty_amount || 0) / 2);
+      if (remainingToTarget > 0 && missedContributionRemaining >= remainingToTarget) {
+        defaultCompletionPlanIds.add(row.plan_id);
+      }
+    }
 
     // Step 5: Pre-compute which plans are due (no transactions needed)
     const duePlans = [];
@@ -321,6 +373,7 @@ export const runDeductionJob = async () => {
       const config = PLAN_CONFIG[plan.plan_name];
       if (!config) continue;
       if (todayDefaultPlans.has(plan.id)) continue;
+      if (defaultCompletionPlanIds.has(plan.id)) continue;
 
       const lastDeductionDate = lastTxByPlan[plan.id] || null;
       if (computeIsDue(plan, config, lastDeductionDate, watNow, todayDayName)) {
