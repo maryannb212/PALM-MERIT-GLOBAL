@@ -49,11 +49,13 @@ export const evaluateClearanceRestrictions = async (
   const { rows: downlineDefaultRows } = await client.query(
     `SELECT DISTINCT d.user_id, u.first_name, u.last_name
      FROM referral_codes rc
+    LEFT JOIN savings_plans sp ON sp.id = rc.plan_id
      JOIN defaults d ON d.user_id = rc.used_by_user_id
      JOIN users u ON u.id = d.user_id
      WHERE rc.user_id = $1
        AND rc.used_by_user_id IS NOT NULL
        AND d.resolved = FALSE
+      AND sp.status IS DISTINCT FROM 'settled'
      ORDER BY u.first_name, u.last_name`,
     [userId]
   );
