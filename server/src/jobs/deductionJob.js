@@ -181,7 +181,15 @@ const computeIsDue = (plan, config, lastDeductionDate, watNow, todayDayName) => 
     } else {
       const lastWat = toWATDate(new Date(lastDeductionDate));
       const daysSinceLast = calendarDaysBetween(watNow, lastWat);
-      if (daysSinceLast >= 7) {
+      const preferredDay = (plan.preferred_day || '').trim().toLowerCase();
+
+      if (preferredDay) {
+        // A manual Thursday run after a missed Wednesday must not move the
+        // weekly schedule to Thursday. Allow a six-day gap so the next
+        // Wednesday run remains due, while still requiring the preferred day.
+        isDue = preferredDay === todayDayName.toLowerCase() && daysSinceLast >= 6;
+      } else if (daysSinceLast >= 7) {
+        // Legacy plans without a preferred day keep the old seven-day rule.
         isDue = true;
       }
     }
